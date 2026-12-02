@@ -162,7 +162,7 @@ page = st.radio("Page", ["New lecture", "My lectures"], horizontal=True,
 if page == "New lecture":
     course = st.text_input("Course name")
     lang = st.selectbox("Translate terms into",
-                        ["Chinese", "French", "English", "Arabic", "Spanish"],
+                        ["English", "French", "Chinese", "Arabic", "Spanish"],
                         key="lang", on_change=on_language)
     text = st.text_area("Paste the lecture transcript (or slide text)", height=250)
     if st.button("Generate notes", type="primary", disabled=not (course and text)):
