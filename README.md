@@ -2,7 +2,12 @@
 
 Streamlit web app + Supabase (PostgreSQL) database + any OpenAI-compatible AI API.
 
-Flow: paste a lecture transcript → AI generates summary, key points, glossary and flashcards → stored in the database → user reviews notes and flips flashcards. Each user gets a unique id (kept in the URL), and every action is logged in the `actions` tracking table.
+Flow: paste a lecture transcript → AI generates summary, key points, glossary and flashcards → stored in the database → user reviews notes and flips flashcards.
+
+User tracking:
+- Each user gets a unique id (kept in the URL); each visit gets a session id.
+- `actions`: every click / choice (open app, change page, choose language, generate, select lecture, open/close notes, show/hide answer), with time.
+- `reading_time`: one row each time a lecture's notes are opened; `last_seen_at` is refreshed every 15 s while they stay open, so the time spent is known even if the user just closes the browser.
 
 ## Files
 - `app.py` — the app

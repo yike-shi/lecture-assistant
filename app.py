@@ -2,17 +2,23 @@
 
 Flow: paste a lecture transcript -> AI generates notes, glossary and flashcards
 -> everything is stored in Supabase -> user reviews notes and flips flashcards.
-Every user action is logged in the `actions` tracking table.
+
+User tracking:
+- every click / choice is logged in the `actions` table (with a session id per visit)
+- time spent on each lecture is measured in the `reading_time` table
+  (row created when notes are opened, refreshed every 15 s while they stay open)
 """
 import json
 import re
 import uuid
+from datetime import datetime, timezone
 
 import requests
 import streamlit as st
 from supabase import create_client
 
 st.set_page_config(page_title="AI Lecture Assistant", page_icon="📚")
+HEARTBEAT_SECONDS = 15
 
 
 # ---------- Database ----------
@@ -24,24 +30,63 @@ def get_db():
 db = get_db()
 
 
-def log_action(user_id, action_type, target_id=None):
-    db.table("actions").insert(
-        {"user_id": user_id, "action_type": action_type, "target_id": target_id}
-    ).execute()
+def now():
+    return datetime.now(timezone.utc).isoformat()
 
 
-# ---------- Unique identifier ----------
-# The id is kept in the URL (?uid=...), so a user who bookmarks the link keeps it.
-def get_user_id():
-    uid = st.query_params.get("uid")
-    if not uid:
-        uid = str(uuid.uuid4())
-        st.query_params["uid"] = uid
-    if "registered" not in st.session_state:
-        db.table("users").upsert({"user_id": uid}).execute()
-        log_action(uid, "open_app")
-        st.session_state.registered = True
-    return uid
+def log(action_type, target_id=None, details=None):
+    db.table("actions").insert({
+        "user_id": st.session_state.user_id,
+        "session_id": st.session_state.session_id,
+        "action_type": action_type,
+        "target_id": target_id,
+        "details": details,
+    }).execute()
+
+
+# ---------- Unique identifier + visit ----------
+# User id is kept in the URL (?uid=...): bookmarking the page keeps the same id.
+# Session id changes at each visit (new browser session).
+if "user_id" not in st.session_state:
+    uid = st.query_params.get("uid") or str(uuid.uuid4())
+    st.query_params["uid"] = uid
+    st.session_state.user_id = uid
+    st.session_state.session_id = str(uuid.uuid4())
+    db.table("users").upsert({"user_id": uid}).execute()
+    log("open_app")
+
+
+# ---------- Reading time ----------
+def start_reading(lecture_id):
+    row = db.table("reading_time").insert({
+        "user_id": st.session_state.user_id,
+        "session_id": st.session_state.session_id,
+        "lecture_id": lecture_id,
+    }).execute().data[0]
+    st.session_state.reading_id = row["reading_id"]
+    st.session_state.reading_start = datetime.now(timezone.utc)
+    st.session_state.reading_lecture = lecture_id
+    log("open_notes", lecture_id)
+
+
+def stop_reading(reason):
+    """Close the current reading (if any) and log its duration."""
+    rid = st.session_state.get("reading_id")
+    if rid is None:
+        return
+    db.table("reading_time").update({"last_seen_at": now()}).eq("reading_id", rid).execute()
+    seconds = int((datetime.now(timezone.utc) - st.session_state.reading_start).total_seconds())
+    log("close_notes", st.session_state.reading_lecture, f"{reason}; {seconds}s")
+    st.session_state.reading_id = None
+    st.session_state.reading_lecture = None
+
+
+@st.fragment(run_every=HEARTBEAT_SECONDS)
+def heartbeat():
+    """While notes are open, refresh last_seen_at every few seconds."""
+    rid = st.session_state.get("reading_id")
+    if rid is not None:
+        db.table("reading_time").update({"last_seen_at": now()}).eq("reading_id", rid).execute()
 
 
 # ---------- AI ----------
@@ -92,27 +137,47 @@ def generate(text, lang):
     return fake_ai(text, lang)
 
 
+# ---------- Widget callbacks (each one logs a click) ----------
+def on_navigate():
+    stop_reading("left page")
+    log("navigate", details=st.session_state.page)
+
+
+def on_language():
+    log("choose_language", details=st.session_state.lang)
+
+
+def on_select_lecture():
+    stop_reading("switched lecture")
+    log("select_lecture", st.session_state.selected_lecture)
+
+
 # ---------- Pages ----------
-user_id = get_user_id()
 st.title("📚 AI Lecture Assistant")
-st.caption(f"Your id: `{user_id}` — bookmark this page to keep your notes.")
+st.caption(f"Your id: `{st.session_state.user_id}` — bookmark this page to keep your notes.")
 
-tab_new, tab_review = st.tabs(["New lecture", "My lectures"])
+page = st.radio("Page", ["New lecture", "My lectures"], horizontal=True,
+                key="page", on_change=on_navigate, label_visibility="collapsed")
 
-with tab_new:
+if page == "New lecture":
     course = st.text_input("Course name")
-    lang = st.selectbox("Translate terms into", ["Chinese", "French", "English", "Arabic", "Spanish"])
+    lang = st.selectbox("Translate terms into",
+                        ["Chinese", "French", "English", "Arabic", "Spanish"],
+                        key="lang", on_change=on_language)
     text = st.text_area("Paste the lecture transcript (or slide text)", height=250)
     if st.button("Generate notes", type="primary", disabled=not (course and text)):
         with st.spinner("Generating..."):
             try:
                 out = generate(text, lang)
             except Exception as e:
+                log("generation_error", details=str(e)[:200])
                 st.error(f"AI generation failed: {e}")
                 st.stop()
-            lec = db.table("lectures").insert(
-                {"user_id": user_id, "course_name": course, "transcript": text}
-            ).execute().data[0]
+            lec = db.table("lectures").insert({
+                "user_id": st.session_state.user_id,
+                "course_name": course,
+                "transcript": text,
+            }).execute().data[0]
             db.table("notes").insert({
                 "lecture_id": lec["lecture_id"],
                 "summary": out["summary"],
@@ -122,31 +187,44 @@ with tab_new:
             db.table("flashcards").insert(
                 [{"lecture_id": lec["lecture_id"], **c} for c in out["flashcards"]]
             ).execute()
-            log_action(user_id, "upload_lecture", lec["lecture_id"])
-        st.success("Done! Open the 'My lectures' tab.")
+            log("upload_lecture", lec["lecture_id"], f"{len(text)} chars; {lang}")
+        st.success("Done! Go to 'My lectures'.")
 
-with tab_review:
+else:
     lectures = (db.table("lectures").select("lecture_id, course_name, lecture_date")
-                .eq("user_id", user_id).order("lecture_id", desc=True).execute().data)
+                .eq("user_id", st.session_state.user_id)
+                .order("lecture_id", desc=True).execute().data)
     if not lectures:
         st.info("No lecture yet.")
-    for lec in lectures:
-        with st.expander(f"{lec['course_name']} — {lec['lecture_date']}"):
-            lid = lec["lecture_id"]
-            if st.button("Show notes", key=f"notes{lid}"):
-                log_action(user_id, "view_notes", lid)
-                st.session_state[f"open{lid}"] = True
-            if st.session_state.get(f"open{lid}"):
-                note = db.table("notes").select("*").eq("lecture_id", lid).execute().data[0]
-                st.markdown("**Summary**\n\n" + note["summary"])
-                st.markdown("**Key points**\n" + "".join(f"\n- {p}" for p in note["key_points"].splitlines()))
-                st.markdown("**Glossary**\n" + "".join(f"\n- {g}" for g in note["glossary"].splitlines()))
-                st.markdown("**Flashcards**")
-                cards = db.table("flashcards").select("*").eq("lecture_id", lid).execute().data
-                for c in cards:
-                    st.write("❓ " + c["question"])
-                    if st.button("Show answer", key=f"card{c['card_id']}"):
-                        log_action(user_id, "flip_card", c["card_id"])
-                        st.session_state[f"ans{c['card_id']}"] = True
-                    if st.session_state.get(f"ans{c['card_id']}"):
-                        st.write("✅ " + c["answer"])
+        st.stop()
+
+    labels = {l["lecture_id"]: f"{l['course_name']} — {l['lecture_date']}" for l in lectures}
+    lid = st.selectbox("Choose a lecture", list(labels), format_func=labels.get,
+                       key="selected_lecture", on_change=on_select_lecture)
+
+    if st.session_state.get("reading_lecture") != lid:
+        if st.button("Open notes", type="primary"):
+            start_reading(lid)
+            st.rerun()
+    else:
+        if st.button("Close notes"):
+            stop_reading("closed")
+            st.rerun()
+
+        heartbeat()
+        note = db.table("notes").select("*").eq("lecture_id", lid).execute().data[0]
+        st.markdown("**Summary**\n\n" + note["summary"])
+        st.markdown("**Key points**" + "".join(f"\n- {p}" for p in note["key_points"].splitlines()))
+        st.markdown("**Glossary**" + "".join(f"\n- {g}" for g in note["glossary"].splitlines()))
+
+        st.markdown("**Flashcards**")
+        cards = db.table("flashcards").select("*").eq("lecture_id", lid).execute().data
+        for c in cards:
+            st.write("❓ " + c["question"])
+            shown = st.session_state.get(f"ans{c['card_id']}", False)
+            if st.button("Hide answer" if shown else "Show answer", key=f"card{c['card_id']}"):
+                st.session_state[f"ans{c['card_id']}"] = not shown
+                log("hide_answer" if shown else "show_answer", c["card_id"])
+                st.rerun()
+            if shown:
+                st.write("✅ " + c["answer"])
