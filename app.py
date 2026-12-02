@@ -9,7 +9,10 @@ User tracking:
   (row created when notes are opened, refreshed every 15 s while they stay open)
 """
 import json
+import os
 import re
+import subprocess
+import tempfile
 import uuid
 from datetime import datetime, timezone
 
@@ -137,6 +140,56 @@ def generate(text, lang):
     return fake_ai(text, lang)
 
 
+# ---------- Speech-to-text (transcription) ----------
+SEGMENT_SECONDS = 600  # cut long lectures into 10-minute pieces
+
+
+def split_audio(audio_bytes, filename):
+    """Convert any audio to small mono MP3 pieces (needs ffmpeg).
+    Returns (list of mp3 bytes, total duration in seconds)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "input" + (os.path.splitext(filename)[1] or ".wav"))
+        with open(src, "wb") as f:
+            f.write(audio_bytes)
+        duration = float(subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", src],
+            capture_output=True, text=True, check=True).stdout.strip() or 0)
+        subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-ac", "1", "-ar", "16000",
+             "-b:a", "32k", "-f", "segment", "-segment_time", str(SEGMENT_SECONDS),
+             os.path.join(tmp, "part%03d.mp3")],
+            check=True)
+        parts = sorted(p for p in os.listdir(tmp) if p.startswith("part"))
+        chunks = []
+        for p in parts:
+            with open(os.path.join(tmp, p), "rb") as f:
+                chunks.append(f.read())
+        return chunks, duration
+
+
+def transcribe(audio_bytes, filename):
+    """OpenAI-compatible /audio/transcriptions API, one call per 10-minute piece."""
+    chunks, duration = split_audio(audio_bytes, filename)
+    if not st.secrets.get("AI_API_KEY"):
+        return f"[No AI key: transcription skipped. Audio of {duration / 60:.1f} min received " \
+               f"in {len(chunks)} piece(s).]", duration
+    texts = []
+    progress = st.progress(0.0, text="Transcribing...")
+    for i, chunk in enumerate(chunks):
+        resp = requests.post(
+            st.secrets["AI_BASE_URL"].rstrip("/") + "/audio/transcriptions",
+            headers={"Authorization": f"Bearer {st.secrets['AI_API_KEY']}"},
+            files={"file": (f"part{i:03d}.mp3", chunk, "audio/mpeg")},
+            data={"model": st.secrets["STT_MODEL"]},
+            timeout=600,
+        )
+        resp.raise_for_status()
+        texts.append(resp.json()["text"])
+        progress.progress((i + 1) / len(chunks), text=f"Transcribing... {i + 1}/{len(chunks)}")
+    return " ".join(texts), duration
+
+
 # ---------- Widget callbacks (each one logs a click) ----------
 def on_navigate():
     stop_reading("left page")
@@ -145,6 +198,10 @@ def on_navigate():
 
 def on_language():
     log("choose_language", details=st.session_state.lang)
+
+
+def on_source():
+    log("choose_source", details=st.session_state.source)
 
 
 def on_select_lecture():
@@ -164,9 +221,32 @@ if page == "New lecture":
     lang = st.selectbox("Translate terms into",
                         ["English", "French", "Chinese", "Arabic", "Spanish"],
                         key="lang", on_change=on_language)
-    text = st.text_area("Paste the lecture transcript (or slide text)", height=250)
-    if st.button("Generate notes", type="primary", disabled=not (course and text)):
-        with st.spinner("Generating..."):
+    source = st.radio("Lecture source",
+                      ["Record in the browser", "Upload a recording", "Paste text"],
+                      horizontal=True, key="source", on_change=on_source)
+    audio, text = None, ""
+    if source == "Record in the browser":
+        st.caption("Keep this page open while recording. For a full lecture, "
+                   "recording with your phone's voice recorder and uploading the file is safer.")
+        audio = st.audio_input("Record the lecture")
+    elif source == "Upload a recording":
+        audio = st.file_uploader("Audio file",
+                                 type=["mp3", "m4a", "wav", "webm", "ogg", "aac", "mp4"])
+    else:
+        text = st.text_area("Paste the lecture transcript (or slide text)", height=250)
+
+    if st.button("Generate notes", type="primary", disabled=not (course and (audio or text))):
+        if audio:
+            log("submit_audio", details=f"{source}; {audio.size} bytes")
+            try:
+                with st.spinner("Transcribing the recording..."):
+                    text, duration = transcribe(audio.getvalue(), audio.name or "recording.wav")
+                log("transcribed", details=f"{duration:.0f}s audio; {len(text)} chars")
+            except Exception as e:
+                log("transcription_error", details=str(e)[:200])
+                st.error(f"Transcription failed: {e}")
+                st.stop()
+        with st.spinner("Generating notes..."):
             try:
                 out = generate(text, lang)
             except Exception as e:
@@ -216,6 +296,15 @@ else:
         st.markdown("**Summary**\n\n" + note["summary"])
         st.markdown("**Key points**" + "".join(f"\n- {p}" for p in note["key_points"].splitlines()))
         st.markdown("**Glossary**" + "".join(f"\n- {g}" for g in note["glossary"].splitlines()))
+
+        if st.button("Hide full transcript" if st.session_state.get(f"tr{lid}") else "Show full transcript",
+                     key=f"trbtn{lid}"):
+            st.session_state[f"tr{lid}"] = not st.session_state.get(f"tr{lid}", False)
+            log("show_transcript" if st.session_state[f"tr{lid}"] else "hide_transcript", lid)
+            st.rerun()
+        if st.session_state.get(f"tr{lid}"):
+            tr = db.table("lectures").select("transcript").eq("lecture_id", lid).execute().data[0]
+            st.text_area("Transcript", tr["transcript"], height=250, disabled=True)
 
         st.markdown("**Flashcards**")
         cards = db.table("flashcards").select("*").eq("lecture_id", lid).execute().data

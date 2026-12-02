@@ -2,7 +2,7 @@
 
 Streamlit web app + Supabase (PostgreSQL) database + any OpenAI-compatible AI API.
 
-Flow: paste a lecture transcript → AI generates summary, key points, glossary and flashcards → stored in the database → user reviews notes and flips flashcards.
+Flow: record the lecture in the browser, upload a recording, or paste text → the recording is cut into 10-minute pieces (ffmpeg) and transcribed → AI generates summary, key points, glossary and flashcards → stored in the database → user reviews notes and flips flashcards.
 
 User tracking:
 - Each user gets a unique id (kept in the URL); each visit gets a session id.
@@ -13,6 +13,7 @@ User tracking:
 - `app.py` — the app
 - `schema.sql` — tables + example tracking queries (slide 9c)
 - `requirements.txt` — Python dependencies
+- `packages.txt` — system package for Streamlit Cloud (ffmpeg, to cut recordings)
 - `secrets.toml.example` — settings to copy into Streamlit secrets (never commit real keys)
 
 ## Setup
